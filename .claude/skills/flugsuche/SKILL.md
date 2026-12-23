@@ -27,6 +27,12 @@ Das Werkzeug liegt in `flugsuche/` im Repo (Anleitung: `flugsuche/README.md`).
    bei Reisebüros auf Endpreis an der Kasse, Tarifbedingungen und Umbuchung über das Reisebüro achten. Diese
    Seiten nicht selbst abrufen: Sie sperren automatische Abrufe per Bot-Schutz.
 
+**Preise über mehrere Monate** („Wann ist es am günstigsten?“): nicht viele Einzelsuchen starten, sondern
+`scan.py` nehmen. `scan.json` nach dem Muster von `scan.beispiel.json` anlegen (nie committen, sie enthält
+Reisepläne), mit `.venv/bin/python scan.py --plan` den Umfang zeigen und den Scan im Hintergrund starten. Er
+dauert eine halbe Stunde oder länger, macht nach einem Abbruch dort weiter und schreibt `ergebnis/index.html`.
+Meldet er, dass Google bremst, nicht parallel oder in kürzeren Abständen nachladen.
+
 Meldet die Suche in einer Cloud-Sitzung, Google Flights oder SerpApi sei nicht erreichbar, blockiert
 vermutlich die Netzwerk-Einstellung der Umgebung `www.google.com` bzw. `serpapi.com`. Das dem Nutzer so
 sagen (Freigabe unter Umgebung → Bearbeiten → Netzwerkzugriff), statt Ergebnisse zu schätzen.

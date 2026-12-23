@@ -24,6 +24,16 @@ from search import DatePair, Journey, Leg, Offer, Progress, SearchError, SearchR
 CABIN_CODES = {"economy": 1, "premium": 2, "business": 3, "first": 4}
 LANGUAGE, COUNTRY = "de", "DE"
 
+THROTTLED = (
+    "Google Flights bremst gerade automatische Abrufe von diesem Internetanschluss – "
+    "einige Minuten warten oder weniger auf einmal suchen."
+)
+UNREADABLE = (
+    "Google Flights hat keine lesbaren Ergebnisse geliefert. Meist bremst Google dann zu viele Abrufe: "
+    "einige Minuten warten. Hält das an, hat Google die Seite geändert: fli aktualisieren (siehe README) "
+    "oder --quelle serpapi verwenden."
+)
+
 # fli-Airline-Namen, die für Passagiere irreführend sind
 AIRLINE_NAMES = {"LH": "Lufthansa", "VL": "Lufthansa City Airlines"}
 
@@ -109,7 +119,7 @@ class GoogleFlightsSource:
     def price_calendar(
         self, request: SearchRequest, pairs: list[DatePair], progress: Progress
     ) -> dict[DatePair, float]:
-        self._airports(request.origins + request.destinations)  # unbekannte Codes sofort melden
+        self.check_airports(request.origins + request.destinations)
         if request.round_trip:
             jobs = _runs_by_nights(pairs)
             calendar, errors = _parallel(
@@ -135,6 +145,10 @@ class GoogleFlightsSource:
         except Exception as error:
             raise _explain_fli(error) from error
 
+    def check_airports(self, codes: list[str]) -> None:
+        """Meldet unbekannte Flughafen-Codes, bevor die Suche beginnt."""
+        self._airports(codes)
+
     def _sweep(self, request: SearchRequest, run: list[DatePair]) -> dict[DatePair, float]:
         """Preise für Paare mit gleicher Nächtezahl und aufeinanderfolgenden Hinflugtagen."""
         from fli.models import DateSearchFilters, PassengerInfo, TripType
@@ -154,7 +168,9 @@ class GoogleFlightsSource:
         nights = (first_back - first_out).days
         wanted = set(run)
         prices = {}
-        found = SearchDates().search(filters, currency=request.currency, language=LANGUAGE, country=COUNTRY)
+        search = SearchDates()
+        search.client = _ResultPagesOnly(search.client)
+        found = search.search(filters, currency=request.currency, language=LANGUAGE, country=COUNTRY)
         for item in found or []:
             out = item.date[0].date()
             pair = (out, out + timedelta(days=nights))
@@ -168,50 +184,90 @@ class GoogleFlightsSource:
         prices = [offer.price for offer in offers if offer.price > 0]
         return {pair: min(prices)} if prices else {}
 
-    def _search(self, request: SearchRequest, pair: DatePair) -> list[Offer]:
-        """Verbindungen für ein Datumspaar (bei Hin und Rück: 1 + expand Seitenabrufe)."""
-        from fli.models import FlightSearchFilters, PassengerInfo, SortBy, TripType
+    def page(self, request: SearchRequest, pair: DatePair, outbound=None) -> tuple[list, list[int] | None]:
+        """Genau ein Seitenabruf (für scan.py): Hinflüge oder, mit outbound, die Rückflüge dazu.
+
+        Gibt Paare aus fli-Ergebnis und Verbindung zurück; der Preis des Ergebnisses gilt
+        für Hin und Rück zusammen. Dazu die Preisspanne, die Google für diese Termine
+        üblich nennt, falls vorhanden.
+        """
+        from fli.search._decoders import parse_flight_row
+        from fli.search._tfs import build_tfs, extract_payload, page_url
+        from fli.search.client import get_client
+
+        filters = self._flight_filters(request, pair)
+        if outbound is not None:
+            filters.flight_segments[0].selected_flight = outbound
+        try:
+            url = page_url(build_tfs(filters), request.currency, LANGUAGE, COUNTRY)
+            payload = extract_payload(get_client().get(url, impersonate="chrome", allow_redirects=True).text)
+        except Exception as error:
+            raise _explain_fli(error) from error
+        if not _is_result_page(payload):
+            raise SearchError(THROTTLED)
+        rows = [row for block in payload[2:4] if block for row in block[0] or []]
+        found = []
+        for row in rows:
+            try:
+                item = parse_flight_row(row)
+                found.append((item, _fli_journey(item)))
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                continue
+        if rows and not found:
+            raise SearchError(UNREADABLE)
+        return [(item, journey) for item, journey in found if item.price], _usual_prices(payload)
+
+    def offer(self, request: SearchRequest, item) -> Offer:
+        """Baut aus einem fli-Ergebnis (bei Hin und Rück ein Paar) eine Verbindung mit Link."""
+        from fli.models import PassengerInfo, SeatType
         from fli.search import SearchFlights
 
+        parts = item if isinstance(item, tuple) else (item,)
+        # Bei Hin und Rück nennt Google an beiden Teilen einen Gesamtpreis; ein
+        # teurerer Rückflug verteuert die Kombination, daher zählt der höhere.
+        prices = [part.price for part in parts if part.price]
+        link = SearchFlights().build_flight_booking_url(
+            item,
+            currency=request.currency,
+            language=LANGUAGE,
+            country=COUNTRY,
+            seat_type=SeatType(CABIN_CODES[request.cabin]),
+            passenger_info=PassengerInfo(adults=request.adults),
+        )
+        return Offer(
+            price=max(prices, default=0.0),
+            currency=parts[0].currency or request.currency,
+            outbound=_fli_journey(parts[0]),
+            inbound=_fli_journey(parts[1]) if len(parts) > 1 else None,
+            link=link,
+        )
+
+    def _search(self, request: SearchRequest, pair: DatePair) -> list[Offer]:
+        """Verbindungen für ein Datumspaar (bei Hin und Rück: 1 + expand Seitenabrufe)."""
+        from fli.search import SearchFlights
+
+        found = SearchFlights().search(  # nicht threadsicher, daher je Abfrage neu
+            self._flight_filters(request, pair),
+            top_n=self.expand,
+            currency=request.currency,
+            language=LANGUAGE,
+            country=COUNTRY,
+        )
+        return [self.offer(request, item) for item in found or []]
+
+    def _flight_filters(self, request: SearchRequest, pair: DatePair):
+        from fli.models import FlightSearchFilters, PassengerInfo, SortBy, TripType
+
         out, back = pair
-        passengers = PassengerInfo(adults=request.adults)
-        filters = FlightSearchFilters(
+        return FlightSearchFilters(
             trip_type=TripType.ROUND_TRIP if back else TripType.ONE_WAY,
-            passenger_info=passengers,
+            passenger_info=PassengerInfo(adults=request.adults),
             flight_segments=self._segments(request, out, back),
             # Googles Mischung aus Preis und Dauer entscheidet, welche Hinflüge
             # mit Rückflügen kombiniert werden.
             sort_by=SortBy.BEST,
             **self._filters(request),
         )
-        client = SearchFlights()  # nicht threadsicher, daher je Abfrage neu
-        found = client.search(
-            filters, top_n=self.expand, currency=request.currency, language=LANGUAGE, country=COUNTRY
-        )
-        offers = []
-        for item in found or []:
-            parts = item if isinstance(item, tuple) else (item,)
-            # Bei Hin und Rück nennt Google an beiden Teilen einen Gesamtpreis; ein
-            # teurerer Rückflug verteuert die Kombination, daher zählt der höhere.
-            prices = [part.price for part in parts if part.price]
-            link = client.build_flight_booking_url(
-                item,
-                currency=request.currency,
-                language=LANGUAGE,
-                country=COUNTRY,
-                seat_type=filters.seat_type,
-                passenger_info=passengers,
-            )
-            offers.append(
-                Offer(
-                    price=max(prices, default=0.0),
-                    currency=parts[0].currency or request.currency,
-                    outbound=_fli_journey(parts[0]),
-                    inbound=_fli_journey(parts[1]) if len(parts) > 1 else None,
-                    link=link,
-                )
-            )
-        return offers
 
     def _filters(self, request: SearchRequest) -> dict:
         from fli.models import MaxStops, SeatType
@@ -251,6 +307,42 @@ class GoogleFlightsSource:
         return airports
 
 
+def _is_result_page(payload) -> bool:
+    """Bremst Google, kommt statt der Ergebnisse eine Fehlermeldung oder die Startseite.
+
+    Die Startseite hat 2 Datenblöcke, eine Ergebnisseite rund 30 (auch ohne Treffer
+    mehr als die Blöcke 2 und 3 mit den Flügen).
+    """
+    return isinstance(payload, list) and len(payload) > 3
+
+
+class _ResultPagesOnly:
+    """Reicht Abrufe an fli durch und meldet einen Fehler, wenn Google die Startseite schickt.
+
+    fli würde sie im Preiskalender als "keine Flüge an diesem Tag" werten.
+    """
+
+    def __init__(self, client):
+        self._client = client
+
+    def get(self, url: str, **options):
+        from fli.search._tfs import extract_payload
+
+        response = self._client.get(url, **options)
+        payload = extract_payload(response.text)
+        if payload is not None and not _is_result_page(payload):
+            raise SearchError(THROTTLED)
+        return response
+
+
+def _usual_prices(payload: list) -> list[int] | None:
+    """Übliche Preisspanne laut Google, z. B. [600, 1050]."""
+    try:
+        return [int(payload[5][4][1]), int(payload[5][5][1])]
+    except (IndexError, TypeError):
+        return None
+
+
 def _code(member) -> str:
     """IATA-Code eines fli-Enums (Codes, die mit einer Ziffer beginnen, tragen dort ein '_')."""
     return member.name.removeprefix("_")
@@ -281,6 +373,8 @@ def _explain_fli(error: Exception) -> SearchError:
     """Übersetzt Fehler aus fli in verständliche Hinweise."""
     if isinstance(error, SearchError):
         return error
+    if THROTTLED in str(error):  # von _ResultPagesOnly gemeldet, von fli in einen eigenen Fehler verpackt
+        return SearchError(THROTTLED)
     from fli.search.exceptions import (
         SearchConnectionError,
         SearchHTTPError,
@@ -290,17 +384,11 @@ def _explain_fli(error: Exception) -> SearchError:
     )
 
     if isinstance(error, SearchHTTPError) and error.status_code == 429:
-        return SearchError(
-            "Google Flights bremst gerade zu viele Anfragen (HTTP 429) – ein paar Minuten warten "
-            "oder weniger Tage auf einmal suchen."
-        )
+        return SearchError(f"{THROTTLED} (HTTP 429)")
     if isinstance(error, (SearchConnectionError, SearchTimeoutError)):
         return SearchError(f"Google Flights ist nicht erreichbar ({error}). Internetverbindung prüfen.")
     if isinstance(error, (SearchParseError, SearchRejectedError)):
-        return SearchError(
-            "Google Flights hat keine lesbaren Daten geliefert – vermutlich hat Google die Seite "
-            "geändert. fli aktualisieren (siehe README) oder --quelle serpapi verwenden."
-        )
+        return SearchError(UNREADABLE)
     return SearchError(f"Google Flights: {error}")
 
 

@@ -6,6 +6,8 @@ Zielflughäfen, je ein Zeitraum für Hin- und Rückflug, Economy, Premium Econom
 | Teil | Was es ist |
 |---|---|
 | `flugsuche.py` | Suche über die Kommandozeile, ohne KI und ohne Kosten |
+| `scan.py` | Preis-Scan über viele Monate mit Bericht als HTML-Seite, ohne KI und ohne Kosten |
+| `automatik.py` | lässt den Scan auf dem Mac jede Woche von selbst laufen |
 | `agent.py` | KI-Agent (Claude): Reisewunsch in normaler Sprache eingeben, er sucht und erklärt das Ergebnis |
 | `.claude/skills/flugsuche/` | dasselbe direkt in Claude Code, auch in der Claude-App, ohne eigenen API-Schlüssel |
 
@@ -24,7 +26,7 @@ jeweils mit Link zu Google Flights zum Prüfen und Buchen.
 
 ## Einrichten (einmalig)
 
-Benötigt **Python 3.10 oder neuer** und **git** (macOS: `brew install python`, git bringen die Xcode-Befehlszeilenwerkzeuge mit; Windows: [python.org](https://www.python.org/downloads/) und [git-scm.com](https://git-scm.com/)).
+Benötigt **Python 3.10 oder neuer** (macOS: Installer von [python.org](https://www.python.org/downloads/) oder `brew install python`; Windows: [python.org](https://www.python.org/downloads/)).
 
 ```bash
 cd flugsuche
@@ -75,6 +77,55 @@ Beste Verbindungen (10 von 23):
 | `--quelle serpapi` | Datenquelle wechseln, siehe unten |
 | `--json` | Ergebnis als JSON (für eigene Auswertungen) |
 
+## Preis-Scan über viele Monate
+
+`flugsuche.py` prüft einen kurzen Zeitraum vollständig. Für Fragen wie *„Wann ist es zwischen März und
+August am günstigsten?“* gibt es `scan.py`. Reiseziele, Zeitraum, Aufenthaltsdauer und Klassen stehen fest in
+einer Datei, danach genügt ein Befehl:
+
+```bash
+cp scan.beispiel.json scan.json          # und die eigenen Angaben eintragen
+python3 scan.py --plan                   # zeigt, wie viele Seiten das werden
+python3 scan.py                          # scannt, der Bericht steht danach in ergebnis/index.html
+```
+
+Flughäfen einer Zielstadt stehen in `nach` zusammen (`"BKK,DMK"`) und werden mit einem Abruf geprüft.
+`scan.json` und `ergebnis/` bleiben auf dem eigenen Rechner, git übergeht sie.
+
+Alle Termine eines halben Jahres zu prüfen wären Zehntausende Abrufe. Der Scan geht deshalb in Stufen vor:
+
+1. **Überblick:** alle Strecken an denselben drei Terminen
+2. **Wochen:** die sechs besten Strecken an einem Termin in jeder Woche
+3. **Feinsuche:** rund um den besten Termin jedes Monats alle Abflug- und Rückflugtage
+4. **Details:** Rückflug, Uhrzeiten und Link der besten Verbindungen jedes Monats
+
+10 Abflughäfen, 2 Städte und 6 Monate in einer Klasse ergeben so gut 300 Abrufe, das dauert ungebremst
+knapp eine halbe Stunde. Der Bericht zeigt die beste Verbindung je Monat, den günstigsten Preis je Woche und
+einen Vergleich aller Strecken. Er kommt ohne JavaScript aus und öffnet sich auch in der Dateien-App des iPhones.
+
+**Wenn Google bremst,** wartet der Scan immer länger und bricht nach zehn Fehlschlägen in Folge ab. Alles
+Geladene ist gespeichert: Ein neuer Start innerhalb von zwei Tagen lädt nur nach, was fehlt. Aus
+Rechenzentren (Cloud-Sitzungen, GitHub Actions) bremst Google nach Erfahrung der fli-Entwickler eher als am
+Internetanschluss zu Hause.
+
+### Jede Woche automatisch (Mac)
+
+```bash
+python3 automatik.py                     # montags um 7:40 Uhr, --tag und --uhrzeit ändern das
+python3 automatik.py --jetzt             # zusätzlich sofort einmal starten
+python3 automatik.py --aus               # wieder abschalten
+```
+
+Der Bericht liegt danach als `Flugpreise.html` im Ordner *Flugsuche* in iCloud Drive und lässt sich auf dem
+iPhone in der App *Dateien* öffnen. Den Auftrag führt macOS selbst aus (launchd), es laufen weder Claude noch
+ein anderes Programm im Hintergrund. Schläft der Mac zur eingestellten Zeit, holt er den Scan beim nächsten
+Aufwachen nach. Fragt macOS beim ersten Lauf, ob Python auf iCloud Drive zugreifen darf, bitte erlauben.
+Klappt etwas nicht, steht der Grund in `ergebnis/automatik.log`. Den Ordner mit der Flugsuche am besten nicht in
+*Schreibtisch*, *Dokumente* oder *Downloads* ablegen: Dort kann macOS Hintergrundaufträgen den Zugriff verweigern.
+
+Unter Linux genügt ein Cron-Eintrag:
+`40 7 * * 1 cd ~/flugsuche && .venv/bin/python scan.py --kopie ~/Flugpreise.html`
+
 ## KI-Agent: suchen in normaler Sprache
 
 ```bash
@@ -107,7 +158,7 @@ Für **Cloud-Sitzungen** (Claude Code im Web oder in der App) muss die Netzwerk-
 
 | Quelle | Kosten | Hinweise |
 |---|---|---|
-| `google` (Standard) | kostenlos, ohne Anmeldung | Liest über die Bibliothek [fli](https://github.com/punitarani/fli) die öffentliche Google-Flights-Seite. Das ist inoffiziell: Ändert Google die Seite, kann die Suche ausfallen, bis fli angepasst ist. Dann in `requirements.txt` einen neueren Commit eintragen oder SerpApi nutzen. Bei sehr vielen Abfragen bremst Google zeitweise (HTTP 429) |
+| `google` (Standard) | kostenlos, ohne Anmeldung | Liest über die Bibliothek [fli](https://github.com/punitarani/fli) die öffentliche Google-Flights-Seite. Das ist inoffiziell: Ändert Google die Seite, kann die Suche ausfallen, bis fli angepasst ist. Dann in `requirements.txt` eine neuere Version eintragen oder SerpApi nutzen. Bei vielen Abrufen bremst Google zeitweise und schickt statt der Flüge nur die Startseite. Die Suche meldet das dann als Fehler |
 | `serpapi` | kleines Gratis-Kontingent pro Monat, danach kostenpflichtig | Offizielle API mit denselben Google-Flights-Daten. Kostenlos auf [serpapi.com](https://serpapi.com) registrieren, dann `export SERPAPI_KEY=…` und `--quelle serpapi`. Verbrauch: 1 Abfrage je Termin plus 2 je Termin mit Verbindungen; die Ausgabe zeigt die Zahl |
 
 Andere Quellen fehlen bewusst: Die Self-Service-API von Amadeus wurde im Juli 2026 eingestellt,

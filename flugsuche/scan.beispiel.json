@@ -1,0 +1,13 @@
+{
+  "titel": "Flüge nach Thailand im Herbst 2027",
+  "von": ["BER", "FRA", "MUC"],
+  "nach": ["BKK,DMK", "HKT"],
+  "abflug_von": "2027-09-01",
+  "abflug_bis": "2027-11-30",
+  "naechte_min": 14,
+  "naechte_max": 21,
+  "klassen": ["economy", "business"],
+  "personen": 1,
+  "umstiege_max": 1,
+  "namen": {"BER": "Berlin", "FRA": "Frankfurt", "MUC": "München", "BKK": "Bangkok", "DMK": "Bangkok-Don Mueang", "HKT": "Phuket"}
+}

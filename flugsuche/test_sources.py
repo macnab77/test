@@ -1,4 +1,6 @@
+import json
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -337,3 +339,100 @@ def test_google_rejects_unknown_airport_and_explains_errors(monkeypatch):
     r = request()
     with pytest.raises(SearchError, match="429"):
         source.price_calendar(r, date_pairs(r), lambda message: None)
+
+
+# --- Ergebnisseiten von Google Flights (Aufbau Stand Dezember 2026) --------------
+
+def google_row(price, legs):
+    """Eine Verbindung, wie sie in der Seite steht; nur die Felder, die fli liest.
+
+    legs: (Fluglinie, Nummer, von, nach, Abflug, Ankunft, Minuten)
+    """
+    rows = []
+    for airline, number, origin, target, departure, arrival, minutes in legs:
+        leg = [None] * 33
+        leg[3], leg[4], leg[5], leg[6] = origin, origin, target, target
+        leg[8], leg[10] = [departure.hour, departure.minute], [arrival.hour, arrival.minute]
+        leg[11], leg[16], leg[17] = minutes, 1, "Airbus A350"
+        leg[20], leg[21] = [departure.year, departure.month, departure.day], [arrival.year, arrival.month, arrival.day]
+        leg[22] = [airline, number, None, airline]
+        rows.append(leg)
+    detail = [None] * 25
+    detail[0], detail[1], detail[2] = legs[0][0], [legs[0][0]], rows
+    detail[9] = int((legs[-1][5] - legs[0][4]).total_seconds() // 60)  # ohne Zeitzonen, genügt hier
+    return [detail, [[None, price], ""]]
+
+
+def google_page(best, other=(), usual=(600, 1050)):
+    payload = [None] * 31
+    payload[1] = [[["FRA"]]]
+    payload[2] = [list(best)] if best else None
+    payload[3] = [list(other)] if other else None
+    payload[5] = [3, [None, 773], [None, 723], [None, -51], [None, usual[0]], [None, usual[1]]] if usual else None
+    return _script(payload)
+
+
+def _script(payload):
+    return f"<script>AF_initDataCallback({{key: 'ds:1', hash: '5', data:{json.dumps(payload)}, sideChannel: {{}}}});</script>"
+
+
+START_PAGE = _script([[None, None, 0, "id"], [[8]]])
+ERROR_PAGE = "<script>AF_initDataCallback({key: 'ds:1', data:[13,null,[[\"ErrorResponse\"]]],errorHasStatus: true});</script>"
+
+TG = ("TG", "921", "FRA", "BKK", dt(OUT, 0, 13), dt(OUT, 1, 5), 570)
+TK = [
+    ("TK", "1598", "FRA", "IST", dt(OUT, 0, 7), dt(OUT, 0, 12), 180),
+    ("TK", "196", "IST", "BKK", dt(OUT, 0, 14), dt(OUT, 1, 6), 560),
+]
+
+
+class GooglePages:
+    """Ersetzt den HTTP-Client von fli und liefert die Seiten der Reihe nach."""
+
+    def __init__(self, monkeypatch, *pages):
+        self.pages, self.urls = list(pages), []
+        monkeypatch.setattr("fli.search.client.Client.get", self.get)
+        monkeypatch.setattr("fli.search._tfs._sleep", lambda seconds: None)
+
+    def get(self, url, **options):
+        self.urls.append(url)
+        text = self.pages.pop(0) if len(self.pages) > 1 else self.pages[0]
+        return SimpleNamespace(text=text, url=url, raise_for_status=lambda: None)
+
+
+def test_google_page_reads_fares_of_one_request(monkeypatch):
+    google = GooglePages(monkeypatch, google_page([google_row(886, [TG])], [google_row(773, TK), google_row(None, [TG])]))
+    r = request(origins=["FRA"], destinations=["BKK", "HKT"], cabin="economy", max_stops=1)
+    source = sources.GoogleFlightsSource()
+    found, usual = source.page(r, (OUT, BACK))
+    assert len(google.urls) == 1 and "/travel/flights?tfs=" in google.urls[0]
+    assert [(item.price, j.stops, j.airlines, j.via) for item, j in found] == [
+        (886, 0, ["Thai Airways"], []), (773, 1, ["Turkish Airlines"], ["IST"]),  # ohne Preis -> weggelassen
+    ]
+    assert usual == [600, 1050]
+
+    # Mit gewähltem Hinflug fragt dieselbe Funktion die Rückflüge ab
+    source.page(r, (OUT, BACK), outbound=found[0][0])
+    assert google.urls[1] != google.urls[0]
+    offer = source.offer(r, (found[0][0], found[1][0]))
+    assert offer.price == 886 and offer.outbound.stops == 0 and offer.inbound.stops == 1
+    assert offer.link.startswith("https://www.google.com/travel/flights")
+
+
+@pytest.mark.parametrize("page", [START_PAGE, ERROR_PAGE])
+def test_google_page_reports_throttling(monkeypatch, page):
+    GooglePages(monkeypatch, page)
+    with pytest.raises(SearchError, match="bremst"):
+        sources.GoogleFlightsSource().page(request(), (OUT, BACK))
+
+
+def test_google_page_without_flights_is_no_error(monkeypatch):
+    GooglePages(monkeypatch, google_page([], usual=None))
+    assert sources.GoogleFlightsSource().page(request(), (OUT, BACK)) == ([], None)
+
+
+def test_google_calendar_does_not_mistake_start_page_for_no_flights(monkeypatch):
+    GooglePages(monkeypatch, START_PAGE)
+    r = request(origins=["FRA"], destinations=["BKK"])
+    with pytest.raises(SearchError, match="^Google Flights bremst"):
+        sources.GoogleFlightsSource().price_calendar(r, date_pairs(r), lambda message: None)

@@ -13,3 +13,7 @@ transactions.csv
 __pycache__/
 .pytest_cache/
 .venv/
+
+# Flugsuche: eigene Reisepläne und Ergebnisse
+flugsuche/scan.json
+flugsuche/ergebnis/
