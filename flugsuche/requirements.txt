@@ -1,0 +1,8 @@
+# Google-Flights-Daten, kostenlos und ohne Anmeldung (Bibliothek fli).
+# Bewusst eine feste Version: Der Scan liest die Ergebnisseite über Interna von fli,
+# deshalb nach einer Aktualisierung zuerst die Tests laufen lassen.
+flights==0.11.1
+# Für die Datenquelle SerpApi
+httpx>=0.27
+# Für den KI-Agenten (agent.py)
+anthropic>=1.15
